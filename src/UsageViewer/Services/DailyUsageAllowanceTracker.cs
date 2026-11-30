@@ -12,6 +12,7 @@ internal sealed record AllowanceCheckpoint(decimal BaselineRemaining, decimal Ta
 
 internal sealed class DailyUsageAllowanceTracker
 {
+    private static readonly TimeSpan ClaudeResetTolerance = TimeSpan.FromSeconds(2);
     private readonly string _path;
     private readonly object _gate = new object();
     private Dictionary<string, AllowanceCheckpoint> _entries = new Dictionary<string, AllowanceCheckpoint>();
@@ -81,9 +82,9 @@ internal sealed class DailyUsageAllowanceTracker
             string? reason = item.Reason ?? _loadError ?? (_saveFailed == true ? "오늘 기준 기록 저장 실패" : null);
             if (reason == null && item.Average24Hours != null)
             {
-                string keyText = string.Join("|", "hourly-v1", provider, item.BucketId, date, zone.ToSerializedString(),
-                    item.Window.ResetsAt!.Value.UtcTicks.ToString(CultureInfo.InvariantCulture));
-                string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(keyText)));
+                DateTimeOffset reset = item.Window.ResetsAt!.Value;
+                string scope = string.Join("|", "hourly-v1", provider, item.BucketId, date, zone.ToSerializedString());
+                string key = GetCheckpointKey(scope, reset);
                 decimal remaining = 100m - (decimal)item.Window.UsedPercent;
                 if (remaining == 0 && item.Window.RemainingPercent > 0)
                 {
@@ -91,7 +92,18 @@ internal sealed class DailyUsageAllowanceTracker
                 }
 
                 _entries.TryGetValue(key, out AllowanceCheckpoint? entry);
-                if (entry != null && (now < entry.CheckedAt || snapshot.RetrievedAt < entry.LastReceipt))
+                KeyValuePair<string, AllowanceCheckpoint>[] matches = provider == "claude" ?
+                    FindClaudeCheckpoints(scope, reset) : [];
+                if (matches.Length > 0)
+                {
+                    (key, entry) = matches[0];
+                }
+
+                if (entry != null && entry.ResetsAt <= now)
+                {
+                    reason = "주간 초기화 확인 중 · 새 수신 필요";
+                }
+                else if (entry != null && (now < entry.CheckedAt || snapshot.RetrievedAt < entry.LastReceipt))
                 {
                     reason = "오늘 기준보다 이전 수신이에요 · 새 수신 필요";
                 }
@@ -101,14 +113,12 @@ internal sealed class DailyUsageAllowanceTracker
                 }
                 else
                 {
-                    bool changed = false;
+                    bool changed = matches.Length > 1;
                     if (entry == null)
                     {
-                        decimal target = DailyAllowanceHelper.CalculateTarget(remaining, snapshot.RetrievedAt,
-                            item.Window.ResetsAt!.Value, zone);
+                        decimal target = DailyAllowanceHelper.CalculateTarget(remaining, snapshot.RetrievedAt, reset, zone);
                         entry = new AllowanceCheckpoint(remaining, target,
-                            remaining, snapshot.RetrievedAt, snapshot.RetrievedAt, snapshot.RetrievedAt,
-                            item.Window.ResetsAt.Value);
+                            remaining, snapshot.RetrievedAt, snapshot.RetrievedAt, snapshot.RetrievedAt, reset);
                         changed = true;
                     }
                     else
@@ -135,6 +145,10 @@ internal sealed class DailyUsageAllowanceTracker
 
                     if (changed == true)
                     {
+                        foreach (KeyValuePair<string, AllowanceCheckpoint> duplicate in matches.Skip(1))
+                        {
+                            _entries.Remove(duplicate.Key);
+                        }
                         _entries[key] = entry;
                         _entries = _entries.Where(pair => pair.Value.ResetsAt > now)
                             .OrderByDescending(pair => pair.Value.CheckedAt).Take(128)
@@ -179,6 +193,20 @@ internal sealed class DailyUsageAllowanceTracker
         return result with { Level = invalid == null ? result.Limiting?.Level ?? UsagePacingLevel.Unavailable :
                                                       UsagePacingLevel.Unavailable,
                              Reason = advice.Reason ?? invalid };
+    }
+
+    // Verify the key's date, time zone and bucket before treating nearby Claude resets as one cycle.
+    private KeyValuePair<string, AllowanceCheckpoint>[] FindClaudeCheckpoints(string scope, DateTimeOffset reset)
+    {
+        return _entries.Where(pair => (pair.Value.ResetsAt - reset).Duration() <= ClaudeResetTolerance &&
+                                      pair.Key == GetCheckpointKey(scope, pair.Value.ResetsAt))
+            .OrderBy(pair => pair.Value.StartedAt).ThenByDescending(pair => pair.Value.CheckedAt).ToArray();
+    }
+
+    private static string GetCheckpointKey(string scope, DateTimeOffset reset)
+    {
+        string keyText = scope + "|" + reset.UtcTicks.ToString(CultureInfo.InvariantCulture);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(keyText)));
     }
 
     public Task SaveAsync()

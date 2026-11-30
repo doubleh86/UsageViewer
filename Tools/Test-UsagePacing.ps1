@@ -196,6 +196,7 @@ internal static class PacingProbe
                 CheckTime();
                 CheckStateless();
                 CheckDailyAllowance();
+                CheckClaudeResetJitter();
                 CheckDailyFormula();
                 CheckTomorrowGuidance();
                 CheckCreditUsage();
@@ -949,6 +950,79 @@ internal static class PacingProbe
     private static object Daily(object advice) => Get(Items(advice).Single(), "Daily")!;
     private static decimal DailyValue(object advice, string property) => (decimal)Get(Daily(advice), property)!;
     private static void SaveDaily(object tracker) => ((Task)Invoke(tracker, "SaveAsync")).GetAwaiter().GetResult();
+
+    private static void CheckClaudeResetJitter()
+    {
+        DateTimeOffset reset = DailyStart.AddDays(5).AddMilliseconds(-250);
+        DateTimeOffset shifted = reset.AddMilliseconds(720);
+        DateTimeOffset firstCheck = DailyStart.AddHours(1);
+        DateTimeOffset duplicateStart = firstCheck.AddMinutes(5);
+        TimeZoneInfo zone = TimeZoneInfo.CreateCustomTimeZone("Claude+9", TimeSpan.FromHours(9), "fixture", "fixture");
+        string path = Path.Combine(_root, "claude-reset-jitter.json");
+        object Quota(DateTimeOffset at, double remaining, DateTimeOffset expiry) =>
+            Snapshot(at, Bucket("claude", Window(remaining, 10080, expiry)));
+        string LegacyKey(string provider, DateTimeOffset expiry)
+        {
+            string ticks = expiry.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            string value = $"hourly-v1|{provider}|claude|20261109|{zone.ToSerializedString()}|{ticks}";
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+        }
+
+        string firstKey = LegacyKey("claude", reset);
+        string codexKey = LegacyKey("codex", reset);
+        File.WriteAllText(path, JsonSerializer.Serialize(new System.Collections.Generic.Dictionary<string, object>
+        {
+            [firstKey] = New("Services.AllowanceCheckpoint", 96m, 19m, 94m, DailyStart, firstCheck, firstCheck, reset),
+            [LegacyKey("claude", shifted)] = New("Services.AllowanceCheckpoint",
+                93m, 17m, 93m, duplicateStart, duplicateStart, duplicateStart, shifted),
+            [codexKey] = New("Services.AllowanceCheckpoint", 71m, 14m, 71m, DailyStart, DailyStart, DailyStart, reset)
+        }));
+        object tracker = New("Services.DailyUsageAllowanceTracker", path);
+        object ClaudeAt(DateTimeOffset time, double remaining, DateTimeOffset expiry) =>
+            ApplyDaily(tracker, Quota(time, remaining, expiry), time, "claude", zone);
+
+        object recovered = ClaudeAt(firstCheck.AddMinutes(15), 92, shifted);
+        object recoveredWeek = Items(recovered).Single();
+        Check((decimal)Get(recoveredWeek, "DailyStartRemainingPercent")! == 96m &&
+              DailyValue(recovered, "UsedPercent") == 2m && (DateTimeOffset)Get(Daily(recovered), "CheckedAt")! == firstCheck,
+              "Claude jitter recovers earliest checkpoint even when the newer duplicate is an exact key match");
+        Check((DateTimeOffset)Get(Get(recoveredWeek, "Window")!, "ResetsAt")! == shifted,
+              "display retains the real received reset timestamp");
+        SaveDaily(tracker);
+        using (JsonDocument journal = JsonDocument.Parse(File.ReadAllText(path)))
+        {
+            Check(journal.RootElement.EnumerateObject().Count() == 2 && journal.RootElement.TryGetProperty(firstKey, out _) &&
+                  journal.RootElement.TryGetProperty(codexKey, out _), "only the duplicate Claude checkpoint is removed");
+        }
+
+        tracker = New("Services.DailyUsageAllowanceTracker", path);
+        DateTimeOffset secondCheck = firstCheck.AddHours(1);
+        object refreshed = ClaudeAt(secondCheck, 92, reset.AddMilliseconds(920));
+        Check((decimal)Get(Items(refreshed).Single(), "DailyStartRemainingPercent")! == 96m &&
+              DailyValue(refreshed, "TargetPercent") == DailyValue(recovered, "TargetPercent") &&
+              DailyValue(refreshed, "UsedPercent") == 4m, "jitter preserves today's basis and hourly cadence after restart");
+        for (int sample = 1; sample <= 130; sample++)
+        {
+            ClaudeAt(secondCheck.AddSeconds(sample), 91, reset.AddMilliseconds(sample * 7));
+        }
+        SaveDaily(tracker);
+        using (JsonDocument journal = JsonDocument.Parse(File.ReadAllText(path)))
+        {
+            Check(journal.RootElement.EnumerateObject().Count() == 2 && journal.RootElement.TryGetProperty(firstKey, out _),
+                  "repeated jitter cannot crowd the original daily checkpoint out of the journal");
+        }
+
+        object differentCycle = ClaudeAt(secondCheck.AddMinutes(5), 98, reset.AddDays(1));
+        Check((decimal)Get(Items(differentCycle).Single(), "DailyStartRemainingPercent")! == 98m &&
+              DailyValue(differentCycle, "UsedPercent") == 0m, "a new Claude weekly cycle gets a new start");
+        object nextDay = ClaudeAt(DailyStart.AddDays(1), 87, shifted);
+        Check((decimal)Get(Items(nextDay).Single(), "DailyStartRemainingPercent")! == 87m,
+              "Claude does not reuse a nearby reset from yesterday");
+
+        object codex = ApplyDaily(tracker, Quota(secondCheck, 68, shifted), secondCheck, "codex", zone);
+        Check((decimal)Get(Items(codex).Single(), "DailyStartRemainingPercent")! == 68m,
+              "Codex continues to use the exact reset timestamp as its checkpoint key");
+    }
 
     private static void CheckCustomReset()
     {
